@@ -15,6 +15,7 @@ import (
 var (
 	tweetIDRegex       = regexp.MustCompile(`(?i)(?:twitter|x|fxtwitter|vxtwitter|fixupx)\.com/(?:#!/)?(?:[\w.-]+/)?status(?:es)?/(\d+)`)
 	fxTwitterBaseURL   = "https://api.fxtwitter.com"
+	vxTwitterBaseURL   = "https://api.vxtwitter.com"
 	syndicationBaseURL = "https://cdn.syndication.twimg.com"
 )
 
@@ -44,6 +45,22 @@ type fxTwitterResponse struct {
 			} `json:"photos"`
 		} `json:"media"`
 	} `json:"tweet"`
+}
+
+type vxTwitterResponse struct {
+	TweetID        string   `json:"tweetID"`
+	Text           string   `json:"text"`
+	UserName       string   `json:"user_name"`
+	UserScreenName string   `json:"user_screen_name"`
+	MediaURLs      []string `json:"mediaURLs"`
+	MediaExtended  []struct {
+		Type string `json:"type"`
+		URL  string `json:"url"`
+		Size struct {
+			Width  int `json:"width"`
+			Height int `json:"height"`
+		} `json:"size"`
+	} `json:"media_extended"`
 }
 
 type syndicationResponse struct {
@@ -77,17 +94,38 @@ func ParseTwitter(ctx context.Context, rawURL string) (*ParseResult, error) {
 	client := &http.Client{Timeout: 12 * time.Second}
 
 	// 1. Try FxTwitter API
-	if res, err := fetchFxTwitter(ctx, client, tweetID, rawURL); err == nil && len(res.Media) > 0 {
-		return res, nil
+	fxRes, fxErr := fetchFxTwitter(ctx, client, tweetID, rawURL)
+	if fxErr == nil && len(fxRes.Media) > 0 {
+		return fxRes, nil
+	}
+	if fxErr == nil {
+		fxErr = fmt.Errorf("no media")
 	}
 
-	// 2. Fallback to Twitter Syndication API
-	if res, err := fetchSyndication(ctx, client, tweetID, rawURL); err == nil && len(res.Media) > 0 {
-		return res, nil
+	// 2. Fallback to VxTwitter API —— 线上出口 IP 会被 fxtwitter 直接 404,两家互相兜底
+	vxRes, vxErr := fetchVxTwitter(ctx, client, tweetID, rawURL)
+	if vxErr == nil && len(vxRes.Media) > 0 {
+		return vxRes, nil
+	}
+	if vxErr == nil {
+		vxErr = fmt.Errorf("no media")
 	}
 
-	// 3. Fallback to yt-dlp
-	return ExtractWithYtDlp(ctx, rawURL)
+	// 3. Fallback to Twitter Syndication API
+	synRes, synErr := fetchSyndication(ctx, client, tweetID, rawURL)
+	if synErr == nil && len(synRes.Media) > 0 {
+		return synRes, nil
+	}
+	if synErr == nil {
+		synErr = fmt.Errorf("no media")
+	}
+
+	// 4. Fallback to yt-dlp
+	res, ytErr := ExtractWithYtDlp(ctx, rawURL)
+	if ytErr == nil {
+		return res, nil
+	}
+	return nil, fmt.Errorf("x 解析失败 (fxtwitter: %v, vxtwitter: %v, syndication: %v, yt-dlp: %v)", fxErr, vxErr, synErr, ytErr)
 }
 
 func fetchFxTwitter(ctx context.Context, client *http.Client, tweetID, rawURL string) (*ParseResult, error) {
@@ -202,6 +240,123 @@ func fetchFxTwitter(ctx context.Context, client *http.Client, tweetID, rawURL st
 			URL:      photoURL,
 			Quality:  "original",
 			FileName: SanitizeFileName(rawName),
+			Platform: "twitter",
+			WebURL:   rawURL,
+		})
+	}
+
+	return &ParseResult{
+		Platform:    "twitter",
+		OriginalURL: rawURL,
+		Title:       title,
+		Author:      author,
+		Media:       mediaItems,
+	}, nil
+}
+
+func fetchVxTwitter(ctx context.Context, client *http.Client, tweetID, rawURL string) (*ParseResult, error) {
+	apiURL := fmt.Sprintf("%s/status/%s", vxTwitterBaseURL, tweetID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "DriveCollectorBot/4.0")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("vxtwitter returned status: %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+
+	var vx vxTwitterResponse
+	if err := json.Unmarshal(body, &vx); err != nil {
+		return nil, err
+	}
+	if vx.TweetID == "" {
+		return nil, fmt.Errorf("vxtwitter: empty tweet data")
+	}
+
+	author := vx.UserName
+	if author == "" {
+		author = vx.UserScreenName
+	}
+	if author == "" {
+		author = "Twitter"
+	}
+
+	title := strings.TrimSpace(vx.Text)
+	if title == "" {
+		title = fmt.Sprintf("Tweet %s", tweetID)
+	}
+
+	type vxMedia struct {
+		kind   string
+		url    string
+		height int
+	}
+	items := make([]vxMedia, 0, len(vx.MediaExtended))
+	for _, m := range vx.MediaExtended {
+		if m.URL != "" {
+			items = append(items, vxMedia{kind: m.Type, url: m.URL, height: m.Size.Height})
+		}
+	}
+	if len(items) == 0 {
+		for _, u := range vx.MediaURLs {
+			kind := "video"
+			if strings.Contains(u, "pbs.twimg.com") {
+				kind = "image"
+			}
+			items = append(items, vxMedia{kind: kind, url: u})
+		}
+	}
+
+	var mediaItems []MediaItem
+	for i, m := range items {
+		suffix := ""
+		if len(items) > 1 {
+			suffix = fmt.Sprintf("_%d", i+1)
+		}
+
+		if m.kind == "image" || m.kind == "photo" {
+			photoURL := m.url
+			if strings.Contains(photoURL, "twimg.com") {
+				if strings.Contains(photoURL, "?") {
+					re := regexp.MustCompile(`name=[^&]+`)
+					photoURL = re.ReplaceAllString(photoURL, "name=orig")
+				} else {
+					photoURL = photoURL + "?name=orig"
+				}
+			}
+			mediaItems = append(mediaItems, MediaItem{
+				Type:     "photo",
+				URL:      photoURL,
+				Quality:  "original",
+				FileName: SanitizeFileName(fmt.Sprintf("[X] %s - %s%s.jpg", author, tweetID, suffix)),
+				Platform: "twitter",
+				WebURL:   rawURL,
+			})
+			continue
+		}
+
+		quality := "highest"
+		if m.height > 0 {
+			quality = fmt.Sprintf("%dp", m.height)
+		}
+		mediaItems = append(mediaItems, MediaItem{
+			Type:     "video",
+			URL:      m.url,
+			Quality:  quality,
+			FileName: SanitizeFileName(fmt.Sprintf("[X] %s - %s_%s%s.mp4", author, truncateString(title, 40), tweetID, suffix)),
 			Platform: "twitter",
 			WebURL:   rawURL,
 		})

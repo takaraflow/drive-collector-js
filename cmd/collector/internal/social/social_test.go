@@ -131,6 +131,52 @@ func TestFxTwitterParser(t *testing.T) {
 	}
 }
 
+func TestVxTwitterParser(t *testing.T) {
+	mockResponse := `{
+		"tweetID": "123456",
+		"text": "Check out this video!",
+		"user_name": "Test User",
+		"user_screen_name": "testuser",
+		"hasMedia": true,
+		"mediaURLs": ["https://video.twimg.com/high.mp4"],
+		"media_extended": [
+			{
+				"type": "video",
+				"url": "https://video.twimg.com/high.mp4",
+				"size": {"width": 720, "height": 1280}
+			}
+		]
+	}`
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(mockResponse))
+	}))
+	defer server.Close()
+
+	oldBase := vxTwitterBaseURL
+	vxTwitterBaseURL = server.URL
+	defer func() { vxTwitterBaseURL = oldBase }()
+
+	res, err := fetchVxTwitter(context.Background(), server.Client(), "123456", "https://x.com/testuser/status/123456")
+	if err != nil {
+		t.Fatalf("fetchVxTwitter error: %v", err)
+	}
+	if res.Author != "Test User" {
+		t.Errorf("res.Author = %q, want Test User", res.Author)
+	}
+	if len(res.Media) != 1 {
+		t.Fatalf("len(res.Media) = %d, want 1", len(res.Media))
+	}
+	video := res.Media[0]
+	if video.URL != "https://video.twimg.com/high.mp4" {
+		t.Errorf("video.URL = %q", video.URL)
+	}
+	if video.Quality != "1280p" {
+		t.Errorf("video.Quality = %q, want 1280p", video.Quality)
+	}
+}
+
 func TestTikTokAndDouyinParser(t *testing.T) {
 	mockResponse := `{
 		"code": 0,
